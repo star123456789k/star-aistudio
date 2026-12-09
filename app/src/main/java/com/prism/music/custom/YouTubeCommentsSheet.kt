@@ -1,0 +1,1184 @@
+package com.prism.music.custom
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil3.compose.AsyncImage
+import com.prism.music.R
+import com.prism.music.ui.theme.LocalContainer
+import com.prism.music.ui.theme.PrismIcons
+import kotlinx.coroutines.launch
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun YouTubeCommentsSheet(
+    videoId: String,
+    songTitle: String = "",
+    onDismiss: () -> Unit
+) {
+    val container = LocalContainer.current
+    val innerTube = container.innerTube
+    val http = container.http
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
+    val configKey = CustomTranslationManager.rememberConfigKey()
+
+    var state by remember(videoId) { mutableStateOf<CommentsState>(CommentsState.Loading) }
+    val comments = remember(videoId) { mutableStateListOf<YouTubeComment>() }
+    var nextToken by remember(videoId) { mutableStateOf<String?>(null) }
+    var totalCountText by remember(videoId) { mutableStateOf<String?>(null) }
+    var sortOptions by remember(videoId) { mutableStateOf<List<CommentsSortOption>>(emptyList()) }
+    var isLoadingMore by remember(videoId) { mutableStateOf(false) }
+    var loadMoreError by remember(videoId) { mutableStateOf<String?>(null) }
+    var sessionVersion by remember(videoId) { mutableIntStateOf(0) }
+
+    // AI 댓글 요약 상태
+    var summaryExpanded by remember(videoId) { mutableStateOf(false) }
+    var isSummarizing by remember(videoId) { mutableStateOf(false) }
+    var summaryText by remember(videoId) { mutableStateOf<String?>(null) }
+    var summaryError by remember(videoId) { mutableStateOf<String?>(null) }
+    var summarizedCount by remember(videoId) { mutableIntStateOf(0) }
+
+    val activeSortKey = sortOptions.firstOrNull { it.isSelected }?.title ?: "default"
+    val summaryCacheKey = "${videoId}_${activeSortKey}_$configKey"
+
+    suspend fun fetchNextPage(ver: Int) {
+        val tok = nextToken ?: return
+        if (isLoadingMore) return
+        isLoadingMore = true
+        loadMoreError = null
+        try {
+            val pageResult = YouTubeCommentsRepository.loadNextPage(innerTube, tok)
+            if (sessionVersion != ver) return
+            pageResult.onSuccess { (moreComments, newNextToken) ->
+                val existingIds = comments.mapTo(HashSet()) { it.id }
+                val fresh = moreComments.filter { it.id.isNotBlank() && it.id !in existingIds }
+                if (fresh.isNotEmpty()) {
+                    comments.addAll(fresh)
+                }
+                nextToken = if (newNextToken.isNullOrBlank() || newNextToken == tok || fresh.isEmpty()) {
+                    null
+                } else {
+                    newNextToken
+                }
+            }.onFailure { err ->
+                loadMoreError = err.message ?: "추가 댓글을 불러오지 못했습니다."
+            }
+        } finally {
+            if (sessionVersion == ver) {
+                isLoadingMore = false
+            }
+        }
+    }
+
+    val runSummary: (Boolean) -> Unit = { forceRefresh ->
+        summaryExpanded = true
+        val cached = if (!forceRefresh) CustomTranslationManager.getCachedCommentSummary(summaryCacheKey) else null
+        if (cached != null) {
+            summaryText = cached.summary
+            summarizedCount = cached.analyzedCount
+            summaryError = null
+        } else if (!isSummarizing) {
+            isSummarizing = true
+            summaryError = null
+            val ver = sessionVersion
+            scope.launch {
+                try {
+                    // 댓글이 적고 다음 페이지가 있다면 요약 품질을 위해 1페이지를 추가로 확보
+                    if (comments.size < 25 && nextToken != null && !isLoadingMore) {
+                        fetchNextPage(ver)
+                    }
+                    if (sessionVersion != ver) return@launch
+
+                    val snapshot = comments.toList()
+                    summarizedCount = snapshot.count { it.text.isNotBlank() }.coerceAtMost(40)
+                    val res = CustomTranslationManager.summarizeComments(
+                        context = context,
+                        http = http,
+                        cacheKey = summaryCacheKey,
+                        songTitle = songTitle,
+                        comments = snapshot,
+                        forceRefresh = forceRefresh
+                    )
+                    if (sessionVersion == ver) {
+                        res.onSuccess {
+                            summaryText = it.summary
+                            summarizedCount = it.analyzedCount
+                            summaryError = null
+                        }.onFailure { err ->
+                            summaryError = err.message ?: "댓글 요약에 실패했습니다."
+                        }
+                    }
+                } finally {
+                    if (sessionVersion == ver) {
+                        isSummarizing = false
+                    }
+                }
+            }
+        }
+    }
+
+    // 첫 페이지 로드
+    LaunchedEffect(videoId) {
+        val ver = ++sessionVersion
+        state = CommentsState.Loading
+        comments.clear()
+        nextToken = null
+        isLoadingMore = false
+        loadMoreError = null
+        summaryExpanded = false
+        isSummarizing = false
+        summaryText = null
+        summaryError = null
+        summarizedCount = 0
+        val result = YouTubeCommentsRepository.loadInitialComments(innerTube, videoId)
+        if (sessionVersion != ver) return@LaunchedEffect
+        state = result
+        if (result is CommentsState.Success) {
+            comments.addAll(result.comments)
+            nextToken = result.nextContinuationToken
+            totalCountText = result.totalCountText
+            sortOptions = result.sortOptions
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = CustomLiquidGlass.glassSheetContainerColor(MaterialTheme.colorScheme.surface),
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        dragHandle = { CustomLiquidGlass.GlassDragHandle() },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 16.dp)
+        ) {
+            // 헤더 바
+            CommentsHeader(
+                totalCount = totalCountText,
+                sortOptions = sortOptions,
+                canSummarize = state is CommentsState.Success && comments.isNotEmpty(),
+                summaryExpanded = summaryExpanded,
+                isSummarizing = isSummarizing,
+                onToggleSummary = {
+                    if (summaryExpanded) {
+                        summaryExpanded = false
+                    } else {
+                        runSummary(false)
+                    }
+                },
+                onSelectSort = { sortOption ->
+                    scope.launch {
+                        val ver = ++sessionVersion
+                        state = CommentsState.Loading
+                        comments.clear()
+                        nextToken = null
+                        isLoadingMore = false
+                        loadMoreError = null
+                        summaryExpanded = false
+                        isSummarizing = false
+                        summaryText = null
+                        summaryError = null
+                        summarizedCount = 0
+                        val result = YouTubeCommentsRepository.loadCommentsByToken(innerTube, sortOption.token)
+                        if (sessionVersion != ver) return@launch
+                        state = result
+                        if (result is CommentsState.Success) {
+                            comments.addAll(result.comments)
+                            nextToken = result.nextContinuationToken
+                            totalCountText = result.totalCountText
+                            sortOptions = result.sortOptions.ifEmpty {
+                                sortOptions.map { it.copy(isSelected = it.token == sortOption.token) }
+                            }
+                        }
+                    }
+                },
+                onClose = {
+                    scope.launch {
+                        sheetState.hide()
+                        onDismiss()
+                    }
+                }
+            )
+
+            // AI 댓글 요약 카드
+            AnimatedVisibility(visible = summaryExpanded) {
+                CommentsSummaryCard(
+                    summaryText = summaryText,
+                    summaryError = summaryError,
+                    isSummarizing = isSummarizing,
+                    analyzedCount = summarizedCount,
+                    onRefresh = { runSummary(true) },
+                    onDismiss = { summaryExpanded = false }
+                )
+            }
+
+            // 본문
+            when (val s = state) {
+                is CommentsState.Loading -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(300.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(36.dp),
+                                color = MaterialTheme.colorScheme.primary,
+                                strokeWidth = 3.dp
+                            )
+                            Spacer(Modifier.height(14.dp))
+                            Text(
+                                text = "댓글을 불러오는 중...",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                is CommentsState.Disabled -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(260.dp)
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_custom_comment),
+                                contentDescription = null,
+                                modifier = Modifier.size(48.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                text = s.message,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                is CommentsState.Error -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(260.dp)
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = s.message,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                            Spacer(Modifier.height(14.dp))
+                            Button(
+                                onClick = {
+                                    scope.launch {
+                                        val ver = ++sessionVersion
+                                        state = CommentsState.Loading
+                                        comments.clear()
+                                        nextToken = null
+                                        isLoadingMore = false
+                                        loadMoreError = null
+                                        val result = YouTubeCommentsRepository.loadInitialComments(innerTube, videoId)
+                                        if (sessionVersion != ver) return@launch
+                                        state = result
+                                        if (result is CommentsState.Success) {
+                                            comments.addAll(result.comments)
+                                            nextToken = result.nextContinuationToken
+                                            totalCountText = result.totalCountText
+                                            sortOptions = result.sortOptions
+                                        }
+                                    }
+                                }
+                            ) {
+                                Text("다시 시도")
+                            }
+                        }
+                    }
+                }
+
+                is CommentsState.Success -> {
+                    val listState = rememberLazyListState()
+                    val currentNextToken by rememberUpdatedState(nextToken)
+                    val currentLoadingMore by rememberUpdatedState(isLoadingMore)
+                    val currentSession by rememberUpdatedState(sessionVersion)
+
+                    val loadNextPageAction: () -> Unit = {
+                        val ver = currentSession
+                        if (currentNextToken != null && !currentLoadingMore) {
+                            scope.launch {
+                                fetchNextPage(ver)
+                            }
+                        }
+                    }
+
+                    // 무한 스크롤 감지: isLoadingMore 전환 시 LaunchedEffect가 취소되지 않도록 sessionVersion/listState만 키로 사용
+                    LaunchedEffect(sessionVersion, listState) {
+                        snapshotFlow {
+                            val layout = listState.layoutInfo
+                            val total = layout.totalItemsCount
+                            val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index ?: -1
+                            val nearEnd = total > 0 && lastVisible >= (total - 4).coerceAtLeast(0)
+                            nearEnd && nextToken != null && !isLoadingMore && loadMoreError == null
+                        }.collect { shouldTrigger ->
+                            if (shouldTrigger) {
+                                loadNextPageAction()
+                            }
+                        }
+                    }
+
+                    val onTimestampClick: (Long, String) -> Unit = { ms, label ->
+                        val playing = container.player.currentSong.value
+                        val playingStreamId = playing?.let { container.versions.streamedOf(it.id) ?: it.id }
+                        if (playing != null && (playing.id == videoId || playingStreamId == videoId)) {
+                            container.player.seekTo(ms)
+                            android.widget.Toast.makeText(context, "$label 으로 이동", android.widget.Toast.LENGTH_SHORT).show()
+                        } else {
+                            android.widget.Toast.makeText(context, "현재 재생 중인 곡에서만 타임스탬프 이동이 가능합니다", android.widget.Toast.LENGTH_SHORT).show()
+                        }
+                    }
+
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = false),
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        itemsIndexed(
+                            items = comments,
+                            key = { _, item -> item.id }
+                        ) { _, comment ->
+                            CommentRow(
+                                comment = comment,
+                                onTimestampClick = onTimestampClick,
+                                onToggleReplies = {
+                                    val idx = comments.indexOfFirst { it.id == comment.id }
+                                    if (idx == -1) return@CommentRow
+                                    val current = comments[idx]
+                                    if (current.isRepliesExpanded) {
+                                        comments[idx] = current.copy(isRepliesExpanded = false)
+                                    } else if (current.replies.isNotEmpty()) {
+                                        comments[idx] = current.copy(isRepliesExpanded = true)
+                                    } else if (current.replyToken != null) {
+                                        val ver = sessionVersion
+                                        comments[idx] = current.copy(isLoadingReplies = true)
+                                        scope.launch {
+                                            val repRes = YouTubeCommentsRepository.loadReplies(innerTube, current.replyToken)
+                                            if (sessionVersion != ver) return@launch
+                                            val targetIdx = comments.indexOfFirst { it.id == current.id }
+                                            if (targetIdx == -1) return@launch
+                                            val latest = comments[targetIdx]
+                                            repRes.onSuccess { (repList, nextRepToken) ->
+                                                comments[targetIdx] = latest.copy(
+                                                    replies = repList,
+                                                    nextReplyToken = nextRepToken,
+                                                    isLoadingReplies = false,
+                                                    isRepliesExpanded = true
+                                                )
+                                            }.onFailure {
+                                                comments[targetIdx] = latest.copy(isLoadingReplies = false)
+                                            }
+                                        }
+                                    }
+                                },
+                                onLoadMoreReplies = {
+                                    val idx = comments.indexOfFirst { it.id == comment.id }
+                                    if (idx == -1) return@CommentRow
+                                    val current = comments[idx]
+                                    val repToken = current.nextReplyToken ?: return@CommentRow
+                                    val ver = sessionVersion
+                                    comments[idx] = current.copy(isLoadingReplies = true)
+                                    scope.launch {
+                                        val repRes = YouTubeCommentsRepository.loadReplies(innerTube, repToken)
+                                        if (sessionVersion != ver) return@launch
+                                        val targetIdx = comments.indexOfFirst { it.id == current.id }
+                                        if (targetIdx == -1) return@launch
+                                        val latest = comments[targetIdx]
+                                        repRes.onSuccess { (moreRep, nextRepToken) ->
+                                            val existingRepIds = latest.replies.mapTo(HashSet()) { it.id }
+                                            val freshRep = moreRep.filter { it.id !in existingRepIds }
+                                            comments[targetIdx] = latest.copy(
+                                                replies = latest.replies + freshRep,
+                                                nextReplyToken = if (nextRepToken == repToken || freshRep.isEmpty()) null else nextRepToken,
+                                                isLoadingReplies = false
+                                            )
+                                        }.onFailure {
+                                            comments[targetIdx] = latest.copy(isLoadingReplies = false)
+                                        }
+                                    }
+                                }
+                            )
+                        }
+
+                        // 하단 추가 로딩 / 수동 더보기 / 오류 재시도 푸터
+                        if (isLoadingMore || nextToken != null || loadMoreError != null) {
+                            item(key = "__comments_footer__") {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 10.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    when {
+                                        isLoadingMore -> {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(20.dp),
+                                                    strokeWidth = 2.dp
+                                                )
+                                                Text(
+                                                    text = "댓글 더 불러오는 중...",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                        loadMoreError != null -> {
+                                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                                Text(
+                                                    text = loadMoreError ?: "추가 댓글을 불러오지 못했습니다.",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.error
+                                                )
+                                                TextButton(onClick = loadNextPageAction) {
+                                                    Text("다시 불러오기")
+                                                }
+                                            }
+                                        }
+                                        nextToken != null -> {
+                                            TextButton(onClick = loadNextPageAction) {
+                                                Text("댓글 더 보기 (${comments.size}개 로드됨)")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CommentsSummaryCard(
+    summaryText: String?,
+    summaryError: String?,
+    isSummarizing: Boolean,
+    analyzedCount: Int,
+    onRefresh: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f))
+            .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.28f), RoundedCornerShape(16.dp))
+            .padding(12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = CustomCommentIcons.Sparkle,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                    tint = MaterialTheme.colorScheme.primary
+                )
+                Text(
+                    text = if (analyzedCount > 0) "AI 댓글 요약 (${analyzedCount}개 분석)" else "AI 댓글 요약",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (!isSummarizing) {
+                    TextButton(
+                        onClick = onRefresh,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text("새로고침", fontSize = 11.5.sp)
+                    }
+                }
+                TextButton(
+                    onClick = onDismiss,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                ) {
+                    Text("접기", fontSize = 11.5.sp)
+                }
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
+
+        when {
+            isSummarizing -> {
+                Row(
+                    modifier = Modifier.padding(vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = "댓글 반응을 분석해 요약하고 있습니다...",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            summaryError != null -> {
+                Text(
+                    text = summaryError,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+            !summaryText.isNullOrBlank() -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 220.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    Text(
+                        text = summaryText,
+                        style = MaterialTheme.typography.bodySmall,
+                        lineHeight = 19.sp,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CommentsHeader(
+    totalCount: String?,
+    sortOptions: List<CommentsSortOption>,
+    canSummarize: Boolean,
+    summaryExpanded: Boolean,
+    isSummarizing: Boolean,
+    onToggleSummary: () -> Unit,
+    onSelectSort: (CommentsSortOption) -> Unit,
+    onClose: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "댓글",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold
+                )
+                if (!totalCount.isNullOrBlank()) {
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = totalCount,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                if (canSummarize) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(
+                                if (summaryExpanded) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                            )
+                            .clickable(onClick = onToggleSummary)
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        if (isSummarizing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(13.dp),
+                                strokeWidth = 1.6.dp,
+                                color = if (summaryExpanded) MaterialTheme.colorScheme.onPrimary
+                                else MaterialTheme.colorScheme.primary
+                            )
+                        } else {
+                            Icon(
+                                imageVector = CustomCommentIcons.Sparkle,
+                                contentDescription = "댓글 요약",
+                                modifier = Modifier.size(14.dp),
+                                tint = if (summaryExpanded) MaterialTheme.colorScheme.onPrimary
+                                else MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        Text(
+                            text = if (summaryExpanded) "요약 접기" else "댓글 요약",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (summaryExpanded) MaterialTheme.colorScheme.onPrimary
+                            else MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                }
+
+                IconButton(onClick = onClose) {
+                    Icon(
+                        imageVector = PrismIcons.Close,
+                        contentDescription = "닫기",
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+            }
+        }
+
+        // 정렬 옵션 칩 (인기순 / 최신순)
+        if (sortOptions.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                sortOptions.forEach { opt ->
+                    FilterChip(
+                        selected = opt.isSelected,
+                        onClick = { if (!opt.isSelected) onSelectSort(opt) },
+                        label = { Text(opt.title, fontSize = 12.sp, fontWeight = if (opt.isSelected) FontWeight.SemiBold else FontWeight.Normal) },
+                        shape = RoundedCornerShape(8.dp),
+                        border = null,
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = MaterialTheme.colorScheme.onSurface,
+                            selectedLabelColor = MaterialTheme.colorScheme.surface,
+                            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                            labelColor = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CommentRow(
+    comment: YouTubeComment,
+    onTimestampClick: (Long, String) -> Unit,
+    onToggleReplies: () -> Unit,
+    onLoadMoreReplies: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.Top
+    ) {
+        // 프로필 이미지
+        if (comment.authorAvatarUrl != null) {
+            AsyncImage(
+                model = comment.authorAvatarUrl,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primaryContainer),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = comment.authorName.take(1),
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp
+                )
+            }
+        }
+
+        // 댓글 본문 내용
+        Column(modifier = Modifier.weight(1f)) {
+            // 작성자 & 작성 시간 & 배지
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = comment.authorName,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+
+                if (comment.isCreator) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.2f))
+                            .padding(horizontal = 4.dp, vertical = 1.dp)
+                    ) {
+                        Text(
+                            text = "작성자",
+                            color = MaterialTheme.colorScheme.primary,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                if (comment.isPinned) {
+                    Text(
+                        text = "📌 고정됨",
+                        color = MaterialTheme.colorScheme.secondary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+
+                Text(
+                    text = comment.publishedTime,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 11.sp
+                )
+            }
+
+            Spacer(Modifier.height(4.dp))
+
+            val context = LocalContext.current
+            val http = LocalContainer.current.http
+            val scope = rememberCoroutineScope()
+            var isTranslated by remember(comment.id) {
+                mutableStateOf(CustomTranslationManager.getCachedCommentTranslation(comment.id) != null)
+            }
+            var translatedText by remember(comment.id) {
+                mutableStateOf(CustomTranslationManager.getCachedCommentTranslation(comment.id))
+            }
+            var isTranslating by remember(comment.id) { mutableStateOf(false) }
+
+            // 댓글 텍스트 (타임스탬프 2:30 등 자동 감지 및 클릭 시 즉시 이동)
+            TimestampClickableText(
+                text = if (isTranslated && translatedText != null) translatedText!! else comment.text,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                linkColor = MaterialTheme.colorScheme.primary,
+                onTimestampClick = onTimestampClick,
+            )
+
+            val showTranslate = !CustomTranslationManager.isKorean(comment.text)
+            if (showTranslate) {
+                Spacer(Modifier.height(3.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable(enabled = !isTranslating) {
+                            if (isTranslated) {
+                                isTranslated = false
+                            } else {
+                                if (translatedText != null) {
+                                    isTranslated = true
+                                } else {
+                                    scope.launch {
+                                        isTranslating = true
+                                        val res = CustomTranslationManager.translateComment(context, http, comment.id, comment.text)
+                                        translatedText = res
+                                        isTranslated = true
+                                        isTranslating = false
+                                    }
+                                }
+                            }
+                        }
+                        .padding(vertical = 2.dp)
+                ) {
+                    Text(
+                        text = if (isTranslated) "원문 보기" else "한국어로 번역",
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (isTranslating) {
+                        Spacer(Modifier.width(6.dp))
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(11.dp),
+                            strokeWidth = 1.4.dp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(6.dp))
+
+            // 좋아요 & 하트
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                if (!comment.likeCount.isNullOrBlank()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = CustomCommentIcons.ThumbUp,
+                            contentDescription = "좋아요",
+                            modifier = Modifier.size(14.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = comment.likeCount,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                if (comment.isHearted) {
+                    Icon(
+                        imageVector = CustomCommentIcons.Heart,
+                        contentDescription = "크리에이터 하트",
+                        modifier = Modifier.size(14.dp),
+                        tint = Color(0xFFE53935)
+                    )
+                }
+            }
+
+            // 대댓글(답글) 토글 버튼
+            if (!comment.replyCountText.isNullOrBlank() || comment.replyToken != null) {
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onToggleReplies)
+                        .padding(vertical = 4.dp, horizontal = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val replyLabel = comment.replyCountText ?: "답글"
+                    Text(
+                        text = if (comment.isRepliesExpanded) "답글 접기 ▴" else "$replyLabel >",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+
+                    if (comment.isLoadingReplies) {
+                        Spacer(Modifier.width(6.dp))
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(12.dp),
+                            strokeWidth = 1.5.dp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+
+                // 펼쳐진 대댓글 목록
+                AnimatedVisibility(visible = comment.isRepliesExpanded) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        comment.replies.forEach { reply ->
+                            ReplyRow(reply = reply, onTimestampClick = onTimestampClick)
+                        }
+
+                        if (comment.nextReplyToken != null) {
+                            TextButton(
+                                onClick = onLoadMoreReplies,
+                                modifier = Modifier.padding(start = 32.dp)
+                            ) {
+                                Text(
+                                    text = "답글 더보기...",
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReplyRow(
+    reply: YouTubeComment,
+    onTimestampClick: (Long, String) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.Top
+    ) {
+        if (reply.authorAvatarUrl != null) {
+            AsyncImage(
+                model = reply.authorAvatarUrl,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primaryContainer),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = reply.authorName.take(1),
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+
+        Column(modifier = Modifier.weight(1f)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = reply.authorName,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+
+                if (reply.isCreator) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.2f))
+                            .padding(horizontal = 3.dp, vertical = 1.dp)
+                    ) {
+                        Text(
+                            text = "작성자",
+                            color = MaterialTheme.colorScheme.primary,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                Text(
+                    text = reply.publishedTime,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 10.sp
+                )
+            }
+
+            Spacer(Modifier.height(2.dp))
+
+            val context = LocalContext.current
+            val http = LocalContainer.current.http
+            val scope = rememberCoroutineScope()
+            var isTranslated by remember(reply.id) {
+                mutableStateOf(CustomTranslationManager.getCachedCommentTranslation(reply.id) != null)
+            }
+            var translatedText by remember(reply.id) {
+                mutableStateOf(CustomTranslationManager.getCachedCommentTranslation(reply.id))
+            }
+            var isTranslating by remember(reply.id) { mutableStateOf(false) }
+
+            TimestampClickableText(
+                text = if (isTranslated && translatedText != null) translatedText!! else reply.text,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                linkColor = MaterialTheme.colorScheme.primary,
+                onTimestampClick = onTimestampClick,
+            )
+
+            val showTranslate = !CustomTranslationManager.isKorean(reply.text)
+            if (showTranslate) {
+                Spacer(Modifier.height(2.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable(enabled = !isTranslating) {
+                            if (isTranslated) {
+                                isTranslated = false
+                            } else {
+                                if (translatedText != null) {
+                                    isTranslated = true
+                                } else {
+                                    scope.launch {
+                                        isTranslating = true
+                                        val res = CustomTranslationManager.translateComment(context, http, reply.id, reply.text)
+                                        translatedText = res
+                                        isTranslated = true
+                                        isTranslating = false
+                                    }
+                                }
+                            }
+                        }
+                        .padding(vertical = 2.dp)
+                ) {
+                    Text(
+                        text = if (isTranslated) "원문 보기" else "한국어로 번역",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (isTranslating) {
+                        Spacer(Modifier.width(4.dp))
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(10.dp),
+                            strokeWidth = 1.2.dp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.padding(top = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (!reply.likeCount.isNullOrBlank()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = CustomCommentIcons.ThumbUp,
+                            contentDescription = "좋아요",
+                            modifier = Modifier.size(12.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = reply.likeCount,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 10.sp
+                        )
+                    }
+                }
+
+                if (reply.isHearted) {
+                    Icon(
+                        imageVector = CustomCommentIcons.Heart,
+                        contentDescription = "크리에이터 하트",
+                        modifier = Modifier.size(12.dp),
+                        tint = Color(0xFFE53935)
+                    )
+                }
+            }
+        }
+    }
+}

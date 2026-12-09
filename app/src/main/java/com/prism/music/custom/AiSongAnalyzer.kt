@@ -1,0 +1,518 @@
+package com.prism.music.custom
+
+import android.content.Context
+import com.prism.music.data.lyrics.LyricLine
+import com.prism.music.data.model.Song
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+
+data class NarrativeFrame(
+    val speaker: String = "",
+    val listener: String = "",
+    val setting: String = "",
+    val titleMeaning: String = "",
+) {
+    fun isNotEmpty(): Boolean =
+        speaker.isNotBlank() || listener.isNotBlank() || setting.isNotBlank() || titleMeaning.isNotBlank()
+}
+
+data class EmotionArcPoint(
+    val stage: String,
+    val emotion: String,
+    val intensity: Int, // 1..5
+)
+
+data class ExpressionNoteCard(
+    val expression: String,
+    val reading: String = "",
+    val literalMeaning: String = "",
+    val nuance: String = "",
+)
+
+data class LyricSectionAnalysis(
+    val sectionTitle: String,
+    val lyricExcerpt: String,
+    val translatedExcerpt: String = "",
+    val emotionTag: String = "",
+    val interpretation: String,
+)
+
+data class SongAnalysisResult(
+    val oneLineSummary: String,
+    val moodKeywords: List<String>,
+    val narrativeFrame: NarrativeFrame? = null,
+    val emotionArc: List<EmotionArcPoint> = emptyList(),
+    val backgroundAndTheme: String,
+    val sections: List<LyricSectionAnalysis>,
+    val expressionCards: List<ExpressionNoteCard> = emptyList(),
+    val notableExpressions: List<String> = emptyList(),
+    val musicalHighlights: List<String> = emptyList(),
+    val rawFallback: String? = null,
+    val modelLabel: String = "",
+    val analyzedAt: Long = 0L,
+) {
+    fun toShareableText(songTitle: String, artist: String): String = buildString {
+        appendLine("🎵 $songTitle" + if (artist.isNotBlank()) " - $artist" else "")
+        appendLine()
+        if (!rawFallback.isNullOrBlank()) {
+            appendLine(rawFallback.trim())
+            return@buildString
+        }
+        if (oneLineSummary.isNotBlank()) {
+            appendLine("■ 한 줄 요약")
+            appendLine(oneLineSummary)
+            appendLine()
+        }
+        if (moodKeywords.isNotEmpty()) {
+            appendLine(moodKeywords.joinToString(" ") { if (it.startsWith("#")) it else "#$it" })
+            appendLine()
+        }
+        narrativeFrame?.takeIf { it.isNotEmpty() }?.let { nf ->
+            appendLine("■ 화자 · 시점 · 제목의 의미")
+            if (nf.speaker.isNotBlank()) appendLine("• 화자: ${nf.speaker}")
+            if (nf.listener.isNotBlank()) appendLine("• 대상: ${nf.listener}")
+            if (nf.setting.isNotBlank()) appendLine("• 배경: ${nf.setting}")
+            if (nf.titleMeaning.isNotBlank()) appendLine("• 제목의 의미: ${nf.titleMeaning}")
+            appendLine()
+        }
+        if (emotionArc.isNotEmpty()) {
+            appendLine("■ 감정선 흐름")
+            appendLine(emotionArc.joinToString(" → ") { "${it.stage}(${it.emotion})" })
+            appendLine()
+        }
+        if (backgroundAndTheme.isNotBlank()) {
+            appendLine("■ 노래 배경 및 전반적 해석")
+            appendLine(backgroundAndTheme)
+            appendLine()
+        }
+        if (sections.isNotEmpty()) {
+            appendLine("■ 구간별 전체 가사 해석")
+            sections.forEach { sec ->
+                appendLine()
+                val tag = if (sec.emotionTag.isNotBlank()) " · ${sec.emotionTag}" else ""
+                appendLine("[${sec.sectionTitle}$tag]")
+                if (sec.lyricExcerpt.isNotBlank()) appendLine("\"${sec.lyricExcerpt}\"")
+                if (sec.translatedExcerpt.isNotBlank()) appendLine("→ ${sec.translatedExcerpt}")
+                appendLine(sec.interpretation)
+            }
+            appendLine()
+        }
+        if (expressionCards.isNotEmpty()) {
+            appendLine("■ 핵심 표현 · 은유 · 어감 노트")
+            expressionCards.forEach { card ->
+                val readPart = if (card.reading.isNotBlank()) " (${card.reading})" else ""
+                val litPart = if (card.literalMeaning.isNotBlank()) " [직역: ${card.literalMeaning}]" else ""
+                appendLine("• ${card.expression}$readPart$litPart")
+                if (card.nuance.isNotBlank()) appendLine("  ${card.nuance}")
+            }
+            appendLine()
+        } else if (notableExpressions.isNotEmpty()) {
+            appendLine("■ 인상적인 구절 · 표현 노트")
+            notableExpressions.forEach { note -> appendLine("• $note") }
+            appendLine()
+        }
+        if (musicalHighlights.isNotEmpty()) {
+            appendLine("■ 음악적 · 사운드 감상 포인트")
+            musicalHighlights.forEach { h -> appendLine("• $h") }
+        }
+    }.trim()
+}
+
+/**
+ * 연결된 AI(Gemini / OpenAI 호환)를 활용해 전체 가사·화자 시점·감정 곡선·구간별 해석·
+ * 원문 핵심 표현(후리가나/은유)·음악적 감상 포인트를 심층 분석하고 로컬 캐시에 영속화합니다.
+ */
+object AiSongAnalyzer {
+    const val CACHE_DIR_NAME = "ai_song_analysis_cache"
+    private const val CACHE_VERSION = "v2"
+
+    private val memCache = object : LinkedHashMap<String, SongAnalysisResult>(24, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, SongAnalysisResult>?) = size > 32
+    }
+    private val inFlightLocks = ConcurrentHashMap<String, Mutex>()
+
+    fun clearMemoryCache() {
+        synchronized(memCache) { memCache.clear() }
+    }
+
+    private fun md5(input: String): String {
+        val md = MessageDigest.getInstance("MD5")
+        val bytes = md.digest(input.toByteArray(Charsets.UTF_8))
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun cacheDir(context: Context): File = File(context.filesDir, CACHE_DIR_NAME).apply { mkdirs() }
+
+    private fun cleanLyricLines(lines: List<LyricLine>): List<String> = lines.mapNotNull { line ->
+        if (line.isGap) return@mapNotNull null
+        val t = line.text.trim()
+        if (t.isBlank() || (t.startsWith("[") && t.endsWith("]"))) null else t
+    }
+
+    private fun cacheKey(
+        songId: String,
+        cleanedLines: List<String>,
+        config: AiConfig,
+    ): String {
+        val lyricsHash = md5(cleanedLines.joinToString("\n"))
+        val modelHash = md5("${CACHE_VERSION}_comprehensive_${config.provider.name}_${config.model}_${config.endpoint}")
+        return "${CACHE_VERSION}_comprehensive_${md5(songId)}_${lyricsHash.take(12)}_${modelHash.take(12)}"
+    }
+
+    private fun getCacheFile(context: Context, key: String): File = File(cacheDir(context), "$key.json")
+
+    private fun loadFromCache(context: Context, key: String): SongAnalysisResult? {
+        synchronized(memCache) { memCache[key]?.let { return it } }
+        val file = getCacheFile(context, key)
+        if (!file.exists()) return null
+
+        return runCatching {
+            val json = JSONObject(file.readText(Charsets.UTF_8))
+            val parsed = parseStructuredJson(
+                obj = json,
+                modelLabel = json.optString("modelLabel", ""),
+                analyzedAt = json.optLong("analyzedAt", 0L),
+                rawFallback = json.optString("rawFallback", "").takeIf { it.isNotBlank() },
+            ) ?: return@runCatching null
+            synchronized(memCache) { memCache[key] = parsed }
+            parsed
+        }.getOrNull()
+    }
+
+    private fun saveToCache(context: Context, key: String, result: SongAnalysisResult) {
+        synchronized(memCache) { memCache[key] = result }
+        runCatching {
+            val json = JSONObject().apply {
+                put("oneLineSummary", result.oneLineSummary)
+                put("moodKeywords", JSONArray(result.moodKeywords))
+                result.narrativeFrame?.takeIf { it.isNotEmpty() }?.let { nf ->
+                    put("narrativeFrame", JSONObject().apply {
+                        put("speaker", nf.speaker)
+                        put("listener", nf.listener)
+                        put("setting", nf.setting)
+                        put("titleMeaning", nf.titleMeaning)
+                    })
+                }
+                put("emotionArc", JSONArray().apply {
+                    result.emotionArc.forEach { pt ->
+                        put(JSONObject().apply {
+                            put("stage", pt.stage)
+                            put("emotion", pt.emotion)
+                            put("intensity", pt.intensity)
+                        })
+                    }
+                })
+                put("backgroundAndTheme", result.backgroundAndTheme)
+                put("sections", JSONArray().apply {
+                    result.sections.forEach { sec ->
+                        put(JSONObject().apply {
+                            put("sectionTitle", sec.sectionTitle)
+                            put("lyricExcerpt", sec.lyricExcerpt)
+                            put("translatedExcerpt", sec.translatedExcerpt)
+                            put("emotionTag", sec.emotionTag)
+                            put("interpretation", sec.interpretation)
+                        })
+                    }
+                })
+                put("expressionCards", JSONArray().apply {
+                    result.expressionCards.forEach { card ->
+                        put(JSONObject().apply {
+                            put("expression", card.expression)
+                            put("reading", card.reading)
+                            put("literalMeaning", card.literalMeaning)
+                            put("nuance", card.nuance)
+                        })
+                    }
+                })
+                put("notableExpressions", JSONArray(result.notableExpressions))
+                put("musicalHighlights", JSONArray(result.musicalHighlights))
+                put("rawFallback", result.rawFallback ?: "")
+                put("modelLabel", result.modelLabel)
+                put("analyzedAt", result.analyzedAt)
+            }
+            getCacheFile(context, key).writeText(json.toString(), Charsets.UTF_8)
+        }
+    }
+
+    fun getCached(
+        context: Context,
+        songId: String,
+        lyricsLines: List<LyricLine>,
+    ): SongAnalysisResult? {
+        val cleaned = cleanLyricLines(lyricsLines)
+        if (cleaned.isEmpty()) return null
+        val config = AiTranslationConfigStore.getConfig(context)
+        val key = cacheKey(songId, cleaned, config)
+        return loadFromCache(context, key)
+    }
+
+    suspend fun analyze(
+        context: Context,
+        http: OkHttpClient,
+        song: Song,
+        lyricsLines: List<LyricLine>,
+        forceRefresh: Boolean = false,
+    ): Result<SongAnalysisResult> = withContext(Dispatchers.IO) {
+        val config = AiTranslationConfigStore.getConfig(context)
+        if (config.apiKey.isBlank()) {
+            return@withContext Result.failure(
+                IllegalStateException("AI API 키가 설정되지 않았습니다.\n설정 → 가사 및 노래 → 번역 엔진(AI 번역)에서 API 키를 입력해 주세요.")
+            )
+        }
+
+        val cleaned = cleanLyricLines(lyricsLines)
+        if (cleaned.isEmpty()) {
+            return@withContext Result.failure(IllegalStateException("해석할 가사가 없습니다."))
+        }
+
+        val key = cacheKey(song.id, cleaned, config)
+        if (!forceRefresh) {
+            loadFromCache(context, key)?.let { return@withContext Result.success(it) }
+        }
+
+        val mutex = inFlightLocks.computeIfAbsent(key) { Mutex() }
+        mutex.withLock {
+            if (!forceRefresh) {
+                loadFromCache(context, key)?.let { return@withLock Result.success(it) }
+            }
+
+            val lyricsBody = buildString {
+                var chars = 0
+                cleaned.take(150).forEachIndexed { idx, line ->
+                    if (chars > 6500) return@forEachIndexed
+                    appendLine("${idx + 1}. $line")
+                    chars += line.length + 5
+                }
+            }
+
+            val userPrompt = buildString {
+                appendLine("곡 제목: ${song.title}")
+                if (song.artistText.isNotBlank()) appendLine("아티스트: ${song.artistText}")
+                song.album?.title?.takeIf { it.isNotBlank() }?.let { appendLine("앨범: $it") }
+                appendLine()
+                appendLine("[전체 가사]")
+                append(lyricsBody)
+            }
+
+            val systemPrompt = """당신은 음악 평론가이자 문학·다국어 가사 해석 전문가입니다.
+주어진 노래 정보와 전체 가사를 깊이 분석하여 노래의 스토리, 화자의 심리 변화, 감정선, 구간별 해석, 시적 은유 및 핵심 원문 표현(후리가나/발음·어감 차이), 음악적 포인트를 한국어로 통찰력 있고 품격 있게 종합 해석해 주세요.
+
+반드시 아래 JSON 객체 형식만 반환하세요 (코드블록 없이 순수 JSON):
+{
+  "oneLineSummary": "이 노래의 핵심 메시지와 감정선을 1~2문장으로 압축한 핵심 요약",
+  "moodKeywords": ["키워드1", "키워드2", "키워드3", "키워드4", "키워드5"],
+  "narrativeFrame": {
+    "speaker": "가사 속 화자의 정체·심리 상태 (1문장)",
+    "listener": "화자가 말을 거는 대상 (연인, 과거의 나, 세상 등 1문장)",
+    "setting": "노래가 펼쳐지는 시간적·공간적·계절적 배경 (1문장)",
+    "titleMeaning": "곡 제목에 담긴 표면적 의미와 숨은 상징/중의성 (1~2문장)"
+  },
+  "emotionArc": [
+    { "stage": "도입", "emotion": "짧은 감정어(2~5자)", "intensity": 2 },
+    { "stage": "전개", "emotion": "짧은 감정어", "intensity": 3 },
+    { "stage": "절정", "emotion": "짧은 감정어", "intensity": 5 },
+    { "stage": "여운", "emotion": "짧은 감정어", "intensity": 3 }
+  ],
+  "backgroundAndTheme": "노래 전체를 관통하는 서사, 상징 체계, 정서적 여운을 4~6문장으로 깊이 있게 설명",
+  "sections": [
+    {
+      "sectionTitle": "1절 / 프리코러스 / 후렴 / 2절 / 브릿지 / 아웃트로 등 흐름에 맞게 4~7개 구간",
+      "emotionTag": "이 구간의 핵심 정서 1단어(예: 체념, 벅참, 그리움)",
+      "lyricExcerpt": "이 구간을 대표하는 원문 가사 1~2줄",
+      "translatedExcerpt": "위 원문 인용구의 자연스러운 문학적 한국어 번역 (원문이 한국어면 빈 문자열)",
+      "interpretation": "이 구간 가사의 의미, 은유/비유, 화자의 감정 변화를 3~5문장으로 상세 해석"
+    }
+  ],
+  "expressionCards": [
+    {
+      "expression": "인상적인 원문 구절·단어·관용구 (4~6개)",
+      "reading": "일본어 한자 후리가나(히라가나 + 한국어 발음) 또는 외국어 발음. 한국어면 빈 문자열",
+      "literalMeaning": "직역 또는 사전적 뜻 (한국어면 핵심 어원/뜻)",
+      "nuance": "이 표현이 곡에서 가지는 문학적 뉘앙스, 중의적 의미, 언어유희, 문화적 맥락 해설 (2~3문장)"
+    }
+  ],
+  "musicalHighlights": [
+    "보컬 창법, 곡 구조·전조, 가사와 리듬의 호흡 등 감상 시 주목할 음악적 포인트 (2~4개)"
+  ]
+}
+
+규칙:
+- 모든 설명은 자연스럽고 품격 있는 한국어로 작성하세요.
+- emotionArc의 intensity는 1(가장 잔잔함)부터 5(감정·사비 폭발) 사이의 정수 4~6개 단계로 구성하세요.
+- 전체 가사의 처음부터 끝까지 빠짐없이 흐름대로 구간을 나눠 해석하세요.
+- 확인되지 않은 거짓 비화나 가짜 사실은 지어내지 말고, 가사 텍스트와 검증된 맥락을 중심으로 해석하세요.
+- 마크다운 기호(**, ## 등)는 사용하지 마세요."""
+
+            try {
+                val tokenLimit = if (config.provider == AiProvider.GEMINI) 8192 else 4000
+                val raw = AiLyricsTranslator.generateText(
+                    http = http,
+                    config = config,
+                    systemPrompt = systemPrompt,
+                    userContent = userPrompt,
+                    temperature = 0.42,
+                    maxTokens = tokenLimit,
+                    jsonOutput = true
+                )
+                val modelName = config.model.trim().ifBlank {
+                    if (config.provider == AiProvider.GEMINI) AiConfig.DEFAULT_GEMINI_MODEL else AiConfig.DEFAULT_OPENAI_MODEL
+                }
+                val parsed = parseAnalysis(
+                    raw = raw,
+                    modelLabel = "${config.provider.label} · $modelName",
+                )
+                saveToCache(context, key, parsed)
+                Result.success(parsed)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Result.failure(e)
+            }
+        }
+    }
+
+    private fun parseAnalysis(raw: String, modelLabel: String): SongAnalysisResult {
+        val now = System.currentTimeMillis()
+        var text = raw.trim()
+        if (text.startsWith("```json")) text = text.removePrefix("```json").trim()
+        else if (text.startsWith("```")) text = text.removePrefix("```").trim()
+        if (text.endsWith("```")) text = text.removeSuffix("```").trim()
+
+        val start = text.indexOf('{')
+        val end = text.lastIndexOf('}')
+        val jsonStr = if (start != -1 && end > start) text.substring(start, end + 1) else text
+
+        val obj = runCatching { JSONObject(jsonStr) }.getOrNull()
+        if (obj != null) {
+            parseStructuredJson(obj, modelLabel, now, rawFallback = null)?.let { return it }
+        }
+
+        return SongAnalysisResult(
+            oneLineSummary = "",
+            moodKeywords = emptyList(),
+            backgroundAndTheme = "",
+            sections = emptyList(),
+            rawFallback = text.ifBlank { "AI 해석 응답이 비어 있습니다." },
+            modelLabel = modelLabel,
+            analyzedAt = now,
+        )
+    }
+
+    private fun parseStructuredJson(
+        obj: JSONObject,
+        modelLabel: String,
+        analyzedAt: Long,
+        rawFallback: String?,
+    ): SongAnalysisResult? {
+        val oneLine = obj.optString("oneLineSummary", "").trim()
+        val bg = obj.optString("backgroundAndTheme", "").trim()
+
+        val keywords = mutableListOf<String>()
+        obj.optJSONArray("moodKeywords")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                arr.optString(i, "").trim().removePrefix("#").takeIf { it.isNotBlank() }?.let { keywords.add(it) }
+            }
+        }
+
+        val narrative = obj.optJSONObject("narrativeFrame")?.let { nf ->
+            NarrativeFrame(
+                speaker = nf.optString("speaker", "").trim(),
+                listener = nf.optString("listener", "").trim(),
+                setting = nf.optString("setting", "").trim(),
+                titleMeaning = nf.optString("titleMeaning", "").trim(),
+            ).takeIf { it.isNotEmpty() }
+        }
+
+        val arc = mutableListOf<EmotionArcPoint>()
+        obj.optJSONArray("emotionArc")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val stage = item.optString("stage", "").trim()
+                val emotion = item.optString("emotion", "").trim()
+                val intensity = item.optInt("intensity", 3).coerceIn(1, 5)
+                if (stage.isNotBlank() || emotion.isNotBlank()) {
+                    arc.add(EmotionArcPoint(stage.ifBlank { "단계 ${i + 1}" }, emotion, intensity))
+                }
+            }
+        }
+
+        val sections = mutableListOf<LyricSectionAnalysis>()
+        obj.optJSONArray("sections")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val title = item.optString("sectionTitle", "").trim().ifBlank { "구간 ${i + 1}" }
+                val excerpt = item.optString("lyricExcerpt", "").trim()
+                val transExcerpt = item.optString("translatedExcerpt", "").trim()
+                val emotionTag = item.optString("emotionTag", "").trim()
+                val interp = item.optString("interpretation", "").trim()
+                if (interp.isNotBlank()) {
+                    sections.add(
+                        LyricSectionAnalysis(
+                            sectionTitle = title,
+                            lyricExcerpt = excerpt,
+                            translatedExcerpt = transExcerpt,
+                            emotionTag = emotionTag,
+                            interpretation = interp,
+                        )
+                    )
+                }
+            }
+        }
+
+        val exprCards = mutableListOf<ExpressionNoteCard>()
+        obj.optJSONArray("expressionCards")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val expr = item.optString("expression", "").trim()
+                val reading = item.optString("reading", "").trim()
+                val lit = item.optString("literalMeaning", "").trim()
+                val nuance = item.optString("nuance", "").trim()
+                if (expr.isNotBlank() && (nuance.isNotBlank() || lit.isNotBlank())) {
+                    exprCards.add(ExpressionNoteCard(expr, reading, lit, nuance))
+                }
+            }
+        }
+
+        val notes = mutableListOf<String>()
+        obj.optJSONArray("notableExpressions")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                arr.optString(i, "").trim().takeIf { it.isNotBlank() }?.let { notes.add(it) }
+            }
+        }
+
+        val musical = mutableListOf<String>()
+        obj.optJSONArray("musicalHighlights")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                arr.optString(i, "").trim().takeIf { it.isNotBlank() }?.let { musical.add(it) }
+            }
+        }
+
+        if (oneLine.isBlank() && bg.isBlank() && sections.isEmpty() && rawFallback.isNullOrBlank()) {
+            return null
+        }
+
+        return SongAnalysisResult(
+            oneLineSummary = oneLine,
+            moodKeywords = keywords,
+            narrativeFrame = narrative,
+            emotionArc = arc,
+            backgroundAndTheme = bg,
+            sections = sections,
+            expressionCards = exprCards,
+            notableExpressions = notes,
+            musicalHighlights = musical,
+            rawFallback = rawFallback,
+            modelLabel = modelLabel,
+            analyzedAt = analyzedAt,
+        )
+    }
+}
